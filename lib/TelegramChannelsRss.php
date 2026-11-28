@@ -8,7 +8,7 @@ declare(strict_types=1);
 final class TelegramChannelsRss {
 	/**
 	 * @param array{title:string,description:string,image:string,link:string,
-	 *   posts:list<array{link:string,title:string,author:string,date:int,html:string,image:string}>} $channel
+	 *   posts:list<array{link:string,title:string,author:string,date:int,html:string,image:string,hidden:bool}>} $channel
 	 */
 	public static function build(array $channel): string {
 		$xml = '<?xml version="1.0" encoding="UTF-8"?>' . "\n"

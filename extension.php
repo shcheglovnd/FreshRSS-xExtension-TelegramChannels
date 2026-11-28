@@ -88,9 +88,50 @@ final class TelegramChannelsExtension extends Minz_Extension {
 			throw new FreshRSS_Feed_Exception(_t('ext.telegram_channels.error.' . $reason, $channel, $previewUrl));
 		}
 
+		$data['posts'] = $this->revealHiddenPosts($data['posts'], $channel, $data['description'], $data['image'], $feed);
+
 		$file = \SimplePie\File::fromResponse(new \SimplePie\HTTP\RawTextResponse(TelegramChannelsRss::build($data), $url));
 		$simplePie->set_file($file);
 		$simplePie->force_feed(true);   // the body has no Content-Type for SimplePie to recognise; it is our own RSS
+	}
+
+	/**
+	 * Posts the preview only shows as “Please open Telegram to view this post” get the start of their text and their
+	 * picture from their own pages. What a page showed is remembered per channel, so each post is loaded once.
+	 * @param list<array{link:string,title:string,author:string,date:int,html:string,image:string,hidden:bool}> $posts
+	 * @return list<array{link:string,title:string,author:string,date:int,html:string,image:string,hidden:bool}>
+	 */
+	private function revealHiddenPosts(array $posts, string $channel, string $channelDescription, string $channelImage, FreshRSS_Feed $feed): array {
+		if (!in_array(true, array_column($posts, 'hidden'), true)) {
+			return $posts;
+		}
+		$file = $this->getExtensionUserPath() . '/hidden-' . strtolower($channel) . '.json';
+		$known = is_file($file) ? json_decode((string)file_get_contents($file), true) : null;
+		$known = is_array($known) ? $known : [];
+		$seen = [];
+		foreach ($posts as $i => $post) {
+			if (!$post['hidden']) {
+				continue;
+			}
+			$link = $post['link'];
+			$page = $known[$link] ?? null;
+			if (!is_array($page) || !is_string($page['text'] ?? null) || !is_string($page['image'] ?? null)) {
+				$response = FreshRSS_http_Util::httpGet($link, $feed->cacheFilename($link), 'html', $feed->attributes(), $feed->curlOptions());
+				if ($response['fail'] || $response['body'] === '') {
+					continue;   // tried again at the next refresh
+				}
+				$page = TelegramChannelsPage::readPostPage($response['body'], $channelDescription, $channelImage);
+			}
+			$seen[$link] = ['text' => $page['text'], 'image' => $page['image']];
+			$posts[$i] = TelegramChannelsPage::withPostPage($post, $seen[$link]);
+		}
+		// Keep the posts still on the preview, plus a few older ones
+		$known = array_slice(array_merge(array_diff_key($known, $seen), $seen), -100, null, true);
+		if (!is_dir(dirname($file))) {
+			@mkdir(dirname($file), 0770, true);
+		}
+		@file_put_contents($file, json_encode($known, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), LOCK_EX);
+		return $posts;
 	}
 
 	/**

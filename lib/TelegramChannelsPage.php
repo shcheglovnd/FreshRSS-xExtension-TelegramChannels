@@ -61,7 +61,7 @@ final class TelegramChannelsPage {
 	/**
 	 * @param array<string,string> $labels overrides for {@see LABELS}
 	 * @return array{title:string,description:string,image:string,link:string,
-	 *   posts:list<array{link:string,title:string,author:string,date:int,html:string,image:string}>}|null
+	 *   posts:list<array{link:string,title:string,author:string,date:int,html:string,image:string,hidden:bool}>}|null
 	 *   null when the page is not a public channel preview (unknown name, private channel, a user or bot)
 	 */
 	public static function parse(string $html, string $channel, array $labels = []): ?array {
@@ -79,7 +79,7 @@ final class TelegramChannelsPage {
 
 	/**
 	 * @return array{title:string,description:string,image:string,link:string,
-	 *   posts:list<array{link:string,title:string,author:string,date:int,html:string,image:string}>}|null
+	 *   posts:list<array{link:string,title:string,author:string,date:int,html:string,image:string,hidden:bool}>}|null
 	 */
 	private function read(): ?array {
 		$messages = $this->nodes("//div[@data-post and " . self::cls('tgme_widget_message') . "]");
@@ -105,7 +105,7 @@ final class TelegramChannelsPage {
 	}
 
 	/**
-	 * @return array{link:string,title:string,author:string,date:int,html:string,image:string}|null
+	 * @return array{link:string,title:string,author:string,date:int,html:string,image:string,hidden:bool}|null
 	 */
 	private function readPost(DOMElement $message): ?array {
 		$id = $message->getAttribute('data-post');   // "<channel>/<number>"
@@ -285,7 +285,58 @@ final class TelegramChannelsPage {
 			'date' => $date === false ? 0 : $date,
 			'html' => $html,
 			'image' => $images[0] ?? '',
+			// Nothing but “Please open Telegram to view this post”: {@see withPostPage()} can fill it in
+			'hidden' => $plain === '' && $fallbackTitle === '' && $kinds !== [] && array_unique($kinds) === ['unsupported'],
 		];
+	}
+
+	/**
+	 * The start of a post’s text (Telegram cuts it at about 1,000 characters) and its first picture, from the meta tags
+	 * of the post’s own page, https://t.me/<channel>/<number>.
+	 * @param string $channelDescription what the page shows for a post without text, to be ignored
+	 * @param string $channelImage what it shows for a post without a picture (the avatar), to be ignored
+	 * @return array{text:string,image:string}
+	 */
+	public static function readPostPage(string $html, string $channelDescription = '', string $channelImage = ''): array {
+		$doc = new DOMDocument();
+		if (trim($html) === '' || !$doc->loadHTML($html, LIBXML_NONET | LIBXML_NOERROR | LIBXML_NOWARNING | LIBXML_COMPACT)) {
+			return ['text' => '', 'image' => ''];
+		}
+		$xpath = new DOMXPath($doc);
+		$meta = static function (string $property) use ($xpath): string {
+			$list = @$xpath->query("//meta[@property='" . $property . "']/@content");
+			$node = $list === false ? null : $list->item(0);
+			return trim($node->nodeValue ?? '');
+		};
+		$text = $meta('og:description');
+		if (self::clean($text) === self::clean($channelDescription)) {
+			$text = '';
+		}
+		$image = $meta('og:image');
+		return [
+			'text' => $text,
+			'image' => $text !== '' && $image !== $channelImage && preg_match('#^https://[^/]+\.telesco\.pe/#', $image) === 1 ? $image : '',
+		];
+	}
+
+	/**
+	 * A hidden post ({@see readPost()}) completed with what its own page shows ({@see readPostPage()}).
+	 * @param array{link:string,title:string,author:string,date:int,html:string,image:string,hidden:bool} $post
+	 * @param array{text:string,image:string} $page
+	 * @return array{link:string,title:string,author:string,date:int,html:string,image:string,hidden:bool}
+	 */
+	public static function withPostPage(array $post, array $page): array {
+		if (!$post['hidden'] || $page['text'] === '') {
+			return $post;
+		}
+		$text = self::esc($page['text']);
+		$text = preg_replace('#https?://[^\s<>"]+[^\s<>".,;:!?)…]#u', '<a href="$0">$0</a>', $text) ?? $text;
+		$post['html'] = '<div>' . nl2br($text, false) . '</div>'
+			. ($page['image'] !== '' ? '<p><a href="' . self::esc($post['link']) . '"><img src="' . self::esc($page['image']) . '" alt="" /></a></p>' : '')
+			. $post['html'];
+		$post['title'] = self::headline($page['text']) ?: $post['title'];
+		$post['image'] = $post['image'] ?: $page['image'];
+		return $post;
 	}
 
 	/**
@@ -294,12 +345,9 @@ final class TelegramChannelsPage {
 	 * @param list<string> $kinds
 	 */
 	private function title(string $plain, string $fallback, array $kinds): string {
-		$lines = array_values(array_filter(array_map(static fn(string $line): string => self::clean($line), explode("\n", $plain)),
-			static fn(string $line): bool => $line !== ''));
-		if ($lines !== []) {
-			$first = $lines[0];
-			$title = (mb_strlen($first) >= self::TITLE_MIN_FIRST_LINE || count($lines) === 1) ? $first : implode(' ', $lines);
-			return self::shorten($title, self::TITLE_MAX);
+		$headline = self::headline($plain);
+		if ($headline !== '') {
+			return $headline;
 		}
 		if ($fallback !== '') {
 			return self::shorten($fallback, self::TITLE_MAX);
@@ -313,6 +361,18 @@ final class TelegramChannelsPage {
 			in_array('sticker', $kinds, true) => $this->labels['sticker'],
 			default => $this->labels['post'],
 		};
+	}
+
+	/** First line of a text when it reads like a headline, otherwise the start of the text; empty for no text. */
+	private static function headline(string $plain): string {
+		$lines = array_values(array_filter(array_map(static fn(string $line): string => self::clean($line), explode("\n", $plain)),
+			static fn(string $line): bool => $line !== ''));
+		if ($lines === []) {
+			return '';
+		}
+		$first = $lines[0];
+		$title = (mb_strlen($first) >= self::TITLE_MIN_FIRST_LINE || count($lines) === 1) ? $first : implode(' ', $lines);
+		return self::shorten($title, self::TITLE_MAX);
 	}
 
 	/** Emoji images become the emoji character again; relative links become absolute. */
